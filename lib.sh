@@ -217,6 +217,59 @@ fw_apply() {
     fw_family_apply "$IPT" "$1" && fw_family_apply "$IP6T" "$1"
 }
 
+# --- reply routing -----------------------------------------------------------
+#
+# A VPN that only includes selected apps (Tailscale's app split tunneling) gets
+# routing rules for just those apps' UIDs. adbd runs as shell, so it receives
+# connections on the VPN, but its replies are unroutable. netd marks accepted
+# connections with their network and routes them by mark and UID, so the fix is
+# netd's own rule for that network, repeated for the shell UID.
+
+SHELL_UID=2000
+RULE_PREF=16001 # right after netd's rules for marked connections
+
+# Succeeds if adbd's replies on $1 have a route. Otherwise sets REPLY_MARK to
+# the mark of connections accepted on $1. After a VPN reconnects, our old rule
+# names a dead routing table and no longer counts.
+replies_routed() {
+    REPLY_MARK=
+    out="$(ip rule 2>/dev/null)"
+    set -f
+    IFS=$NL
+    for line in $out; do
+        case "$line " in
+            *" oif "*) continue ;;
+            *" fwmark 0x1"*"/0x1ffff iif lo uidrange "*" lookup $1 "*) ;;
+            *) continue ;;
+        esac
+        range=${line#*" uidrange "}
+        range=${range%%" "*}
+        if [ "${range%-*}" -le "$SHELL_UID" ] && [ "${range#*-}" -ge "$SHELL_UID" ]; then
+            REPLY_MARK=
+            break
+        fi
+        REPLY_MARK=${line#*" fwmark "}
+        REPLY_MARK=${REPLY_MARK%%" "*}
+    done
+    unset IFS
+    set +f
+    [ -z "$REPLY_MARK" ]
+}
+
+route_remove() {
+    while ip -4 rule del pref "$RULE_PREF" 2>/dev/null; do :; done
+    while ip -6 rule del pref "$RULE_PREF" 2>/dev/null; do :; done
+}
+
+route_apply() {
+    route_remove
+    replies_routed "$1" && return 0
+    for family in -4 -6; do
+        ip "$family" rule add pref "$RULE_PREF" fwmark "$REPLY_MARK" iif lo \
+            uidrange "$SHELL_UID-$SHELL_UID" lookup "$1" || return 1
+    done
+}
+
 # --- state -------------------------------------------------------------------
 
 # Sets STATE (off | on | stale | exposed) plus CONF_IFACE, ADDRS, TS_IFACE,
@@ -234,7 +287,7 @@ read_state() {
     fw_iface
     if [ -z "$FWIF" ]; then
         STATE=exposed
-    elif [ -n "$TARGET" ] && [ "$FWIF" = "$TARGET" ]; then
+    elif [ -n "$TARGET" ] && [ "$FWIF" = "$TARGET" ] && replies_routed "$TARGET"; then
         STATE=on
         iface_ip "$TARGET"
         ADDR=$IFACE_IP
@@ -261,7 +314,9 @@ update_status() {
         on) write_description "✅ ADB TCP on, $label only: ${ADDR:-$TARGET}:$PORT" ;;
         off) write_description "❌ ADB TCP off. Action enables it on $label." ;;
         stale)
-            if [ -n "$TARGET" ]; then
+            if [ -n "$TARGET" ] && [ "$FWIF" = "$TARGET" ]; then
+                write_description "⚠️ ADB TCP on, but its replies have no route over $label. Action re-applies."
+            elif [ -n "$TARGET" ]; then
                 write_description "⚠️ ADB TCP on, but firewalled to $FWIF while $label is $TARGET. Action re-applies."
             else
                 write_description "⚠️ ADB TCP on, but $label is unavailable, so it can't be reached. Action disables it."
@@ -302,11 +357,20 @@ enable_tcp_adb() {
         return 1
     fi
 
+    if ! route_apply "$iface"; then
+        echo "ERROR: could not route ADB replies over $iface."
+        route_remove
+        is_listening || fw_remove
+        echo "ADB TCP was NOT enabled."
+        return 1
+    fi
+
     # Session only: a reboot turns it off.
     resetprop -p --delete persist.adb.tcp.port >/dev/null 2>&1
     if ! is_listening; then
         if ! resetprop service.adb.tcp.port "$PORT"; then
             echo "ERROR: could not set service.adb.tcp.port."
+            route_remove
             fw_remove
             return 1
         fi
@@ -315,6 +379,7 @@ enable_tcp_adb() {
             echo "ERROR: adbd did not start listening on port $PORT."
             resetprop service.adb.tcp.port -1 >/dev/null 2>&1
             restart_adbd
+            route_remove
             wait_listening 0 && fw_remove
             return 1
         fi
@@ -336,6 +401,7 @@ disable_tcp_adb() {
         echo "ERROR: adbd still listens on port $PORT. Firewall left in place."
         return 1
     fi
+    route_remove
     fw_remove
     echo "ADB TCP: OFF (USB ADB is unaffected)"
 }

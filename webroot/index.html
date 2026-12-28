@@ -119,7 +119,7 @@
   const TEXT = {
     off: ["Off", () => "TCP ADB is disabled.", "Enable"],
     on: ["On", (s) => `Reachable only via ${s.target}.`, ""],
-    stale: ["Unreachable", (s) => `Firewalled to ${s.firewall}, but the selected interface is ${s.target ? `now ${s.target}` : "not available"}.`, "Re-apply"],
+    stale: ["Unreachable", (s) => s.target && s.firewall === s.target ? `ADB replies have no route over ${s.target}.` : `Firewalled to ${s.firewall}, but the selected interface is ${s.target ? `now ${s.target}` : "not available"}.`, "Re-apply"],
     exposed: ["Exposed", (s) => `adbd listens on port ${s.port} on every interface. Something else enabled TCP ADB.`, "Restrict"],
   };
 

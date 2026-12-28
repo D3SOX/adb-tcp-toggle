@@ -19,6 +19,8 @@ You can also pick a fixed interface, for example `wlan0` for LAN access. The mod
 
 If Tailscale reconnects on a different `tun` interface while ADB is on, the port stays firewalled to the old interface and can't be reached. The status shows "Unreachable" until you press Action or Re-apply. If Tailscale is off, Action and the WebUI's Disable button turn TCP ADB off.
 
+If Tailscale's app split tunneling only includes selected apps, Android has no route for adbd's replies and connections time out. The module adds a routing rule for them while ADB is on, so you don't need to change the Tailscale setting. After Tailscale reconnects, the status shows "Unreachable" until you press Action or Re-apply.
+
 ## Safety
 
 - The module installs the firewall before adbd starts listening, and removes it only after adbd has stopped.
